@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import time
+from pathlib import Path
 
 LATEX_ENGINES = ("pdflatex", "xelatex", "lualatex")
 
@@ -182,6 +183,9 @@ def run_latex_build(repo_path, main_file, engine="pdflatex"):
     """
     base = os.path.splitext(main_file)[0]
     workdir = repo_path
+    # A nested main needs its own output directory; keep it inside the project.
+    project = Path(repo_path).resolve()
+    output_dir = (project / main_file).parent.resolve().relative_to(project)
     steps = []
     log_parts = []
     started = time.time()
@@ -189,8 +193,10 @@ def run_latex_build(repo_path, main_file, engine="pdflatex"):
     via_xdv = engine == "xelatex" and shutil.which("xdvipdfmx") is not None
 
     def engine_pass(label):
-        cmd = [engine, "-interaction=nonstopmode", "-file-line-error",
-               "-synctex=1"] + (["-no-pdf"] if via_xdv else []) + [main_file]
+        cmd = [engine, "-interaction=nonstopmode", "-file-line-error", "-synctex=1"]
+        if output_dir != Path("."):
+            cmd.append(f"-output-directory={output_dir}")
+        cmd += (["-no-pdf"] if via_xdv else []) + [main_file]
         try:
             code, out = _run_tool(cmd, workdir)
         except FileNotFoundError:

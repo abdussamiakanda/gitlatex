@@ -36,9 +36,12 @@ class FakeTeX:
         self.calls.append(tool)
         if tool in latex.LATEX_ENGINES:
             self.passes += 1
-            write(os.path.join(cwd, "main.aux"), self.aux(self.passes))
-            write(os.path.join(cwd, "main.log"), self.log)
-            write(os.path.join(cwd, "main.xdv" if "-no-pdf" in cmd else "main.pdf"), "out")
+            outdir = next((arg.split("=", 1)[1] for arg in cmd if arg.startswith("-output-directory=")), ".")
+            base = os.path.join(cwd, outdir, os.path.splitext(os.path.basename(cmd[-1]))[0])
+            write(base + ".aux", self.aux(self.passes))
+            write(base + ".log", self.log)
+            with open(os.path.join(cwd, cmd[-1]), encoding="utf-8") as source:
+                write(base + (".xdv" if "-no-pdf" in cmd else ".pdf"), source.read())
             return self.engine_code, ""
         if tool in ("bibtex", "biber"):
             write(os.path.join(cwd, "main.bbl"), "\\begin{thebibliography}{1}\\end{thebibliography}")
@@ -48,12 +51,12 @@ class FakeTeX:
             return 0, ""
         raise FileNotFoundError(tool)
 
-    def build(self, engine="pdflatex", tools=("bibtex", "biber", "xdvipdfmx")):
+    def build(self, engine="pdflatex", tools=("bibtex", "biber", "xdvipdfmx"), main="main.tex"):
         self.passes = 0
         self.calls = []
         which = lambda name: ("/usr/bin/" + name) if name in tools else None
         with mock.patch.object(latex, "_run_tool", self.run), mock.patch.object(latex.shutil, "which", which):
-            return latex.run_latex_build(self.root, "main.tex", engine)
+            return latex.run_latex_build(self.root, main, engine)
 
 
 class BuildTest(unittest.TestCase):
@@ -65,6 +68,22 @@ class BuildTest(unittest.TestCase):
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    def test_nested_main_refreshes_its_own_pdf(self):
+        folder = os.path.join(self.root, "lecture notes")
+        write(os.path.join(folder, "main.tex"), "edited")
+        write(os.path.join(folder, "main.pdf"), "old preview")
+        write(os.path.join(self.root, "main.pdf"), "other document")
+        tex = FakeTeX(self.root, lambda n: "\\relax\n")
+
+        result = tex.build(main="lecture notes/main.tex")
+
+        self.assertIsNone(result["error"])
+        with open(os.path.join(folder, "main.pdf"), encoding="utf-8") as preview:
+            self.assertEqual(preview.read(), "edited")
+        with open(os.path.join(self.root, "main.pdf"), encoding="utf-8") as other:
+            self.assertEqual(other.read(), "other document")
+        self.assertEqual(tex.calls, ["pdflatex", "pdflatex"])
 
     def test_editing_text_takes_one_pass(self):
         tex = FakeTeX(self.root, lambda n: "\\relax\n\\newlabel{a}{{1}{1}}\n")
