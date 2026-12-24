@@ -7,7 +7,9 @@ refuse anything that escapes their root.
 
 import os
 import re
+import shutil
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from gitlatex import state
 
@@ -135,6 +137,38 @@ def resolve_repo_path(relative_path):
     if rel.startswith("..") or os.path.isabs(rel):
         return None
     return full
+
+
+def write_if_unchanged(root, full, expected, body):
+    """Compare exact UTF-8 bytes under the project lock, then publish the whole file.
+
+    None means create only. An external editor doesn't share our lock, so make
+    the comparison as late as possible, immediately before replacing the file.
+    """
+    target = Path(full).resolve()
+    if Path(root).resolve() not in target.parents:
+        return False
+    if expected is None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    elif not target.is_file():
+        return False
+
+    temp = NamedTemporaryFile(dir=target.parent, prefix=".gitlatex-", delete=False)
+    try:
+        with temp:
+            temp.write(body)
+        if expected is None:
+            os.link(temp.name, target)  # never replace a file another writer just created
+        else:
+            shutil.copymode(target, temp.name)
+            if target.read_bytes() != expected.encode("utf-8"):
+                return False
+            os.replace(temp.name, target)
+        return True
+    except (FileExistsError, FileNotFoundError):
+        return False
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 
 def read_dir_recursive(dir_path):

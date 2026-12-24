@@ -373,15 +373,19 @@ function ShortcutsDialog() {
 
 function DiffDialog({ d }: { d: Extract<Dialog, { type: 'diff' }> }) {
   const host = useRef<HTMLDivElement>(null);
+  const result = useRef<monaco.editor.ITextModel | null>(null);
+  const cancel = () => { closeDialog(); d.onCancel?.(); };
   useEffect(() => {
     if (!host.current) return;
     const lang = languageFor(d.path);
     const original = monaco.editor.createModel(d.original, lang);
     const modified = monaco.editor.createModel(d.modified, lang);
-    const editor = monaco.editor.createDiffEditor(host.current, { readOnly: true, automaticLayout: true, renderSideBySide: true, minimap: { enabled: false }, fontSize: 12.5, originalEditable: false });
+    result.current = modified;
+    const editor = monaco.editor.createDiffEditor(host.current, { readOnly: !d.onSaveResult, automaticLayout: true, renderSideBySide: true, minimap: { enabled: false }, fontSize: 12.5, originalEditable: false });
     editor.setModel({ original, modified });
     applyTheme();
     return () => {
+      result.current = null;
       editor.dispose();
       original.dispose();
       modified.dispose();
@@ -391,15 +395,27 @@ function DiffDialog({ d }: { d: Extract<Dialog, { type: 'diff' }> }) {
     <Modal
       title={d.title}
       icon={<GitCompare className="size-4 text-accent" />}
-      onClose={closeDialog}
+      onClose={cancel}
       width="max-w-6xl"
       footer={
         <>
-          <span className="mr-auto text-xs text-muted">Left: saved version · Right: current</span>
-          <Button variant="ghost" onClick={closeDialog}>Close</Button>
+          <span className="mr-auto text-xs text-muted">
+            {d.onSaveResult ? 'Disk copy on the left · Edit the result on the right' : 'Left: saved version · Right: current'}
+          </span>
+          <Button variant="ghost" onClick={cancel}>Close</Button>
           {d.onRestore && (
-            <Button variant="primary" icon={<RotateCcw className="size-3.5" />} onClick={() => { closeDialog(); d.onRestore?.(); }}>
-              Restore this version
+            <Button variant={d.onSaveResult ? 'secondary' : 'primary'} icon={<RotateCcw className="size-3.5" />} onClick={() => { closeDialog(); d.onRestore?.(); }}>
+              {d.onSaveResult ? 'Use disk version' : 'Restore this version'}
+            </Button>
+          )}
+          {d.onSaveResult && (
+            <Button variant="primary" onClick={() => {
+              const text = result.current?.getValue();
+              if (text === undefined) return;
+              closeDialog();
+              d.onSaveResult?.(text);
+            }}>
+              Save result
             </Button>
           )}
         </>

@@ -26,7 +26,7 @@ from gitlatex import state
 from gitlatex.http import _json, with_project_lock
 from gitlatex.services import comments
 from gitlatex.services.git_backend import Repo
-from gitlatex.services.paths import resolve_repo_path
+from gitlatex.services.paths import resolve_repo_path, write_if_unchanged
 from gitlatex.services.sync import BUILD_SUFFIXES
 
 bp = Blueprint("workspace", __name__)
@@ -209,18 +209,30 @@ def clean_project():
 @bp.route("/api/fs/write", methods=["POST"])
 @with_project_lock
 def write_file():
-    if not state.current_repo_path:
-        return _no_project()
+    root = state.current_repo_path
     data = _json()
+    if "project" in data and (not root or data["project"] != os.path.basename(root)):
+        return jsonify(error="The selected project changed", code="project_changed"), 409
+    if not root:
+        return _no_project()
     full = resolve_repo_path(data.get("path"))
     body = _decode(data)
     if not full or body is None:
         return jsonify(error="Invalid path or content"), 400
+    if root != state.current_repo_path:
+        return jsonify(error="The selected project changed", code="project_changed"), 409
     try:
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "wb") as f:
-            f.write(body)
-        return jsonify(success=True, path=_rel(full))
+        if "expected" in data:
+            expected = data["expected"]
+            if expected is not None and not isinstance(expected, str):
+                return jsonify(error="Expected UTF-8 text or null"), 400
+            if not write_if_unchanged(root, full, expected, body):
+                return jsonify(error="File changed on disk", code="file_changed"), 409
+        else:
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(body)
+        return jsonify(success=True, path=os.path.relpath(full, root).replace("\\", "/"))
     except OSError as e:
         return jsonify(error=str(e)), 500
 

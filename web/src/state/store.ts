@@ -29,7 +29,8 @@ export type Dialog =
   | { type: 'wizard'; wizard: Wizard; source?: 'project' | 'zotero'; query?: string }
   | { type: 'prompt'; title: string; label: string; value: string; placeholder?: string; confirm: string; onSubmit: (v: string) => void | Promise<void>; onCancel?: () => void }
   | { type: 'confirm'; title: string; message: string; confirm: string; danger?: boolean; onConfirm: () => void | Promise<void>; onCancel?: () => void }
-  | { type: 'diff'; title: string; path: string; original: string; modified: string; onRestore?: () => void };
+  | { type: 'diff'; title: string; path: string; original: string; modified: string;
+      onRestore?: () => void; onSaveResult?: (text: string) => void; onCancel?: () => void };
 
 export interface Toast {
   id: number;

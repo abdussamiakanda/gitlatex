@@ -32,6 +32,42 @@ export const KEEP = '.keep';
 
 type ChangeKind = 'tree' | 'content' | 'meta';
 
+// Keep the exact disk version separate from the text Monaco normalises.
+type TexVersion = { path: string; raw: string | null; tag?: string; paused?: boolean; conflict?: string };
+const isTex = (path: string) => /\.tex$/i.test(path);
+const normal = (text: string) => text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+
+/** Repeated TeX commands and blank lines make an unrestricted diff3 very slow.
+ * Find the changed line ranges first. Splice independent ranges and run diff3
+ * only over the overlapping region, falling back to review for very large ones.
+ */
+function mergeTex(base: string, disk: string, local: string) {
+  if (local === disk || local === base || disk === base) return mergeText(base, disk, local);
+  const lines = (text: string) => text ? text.split(/(?<=\n)/) : [];
+  const original = lines(base);
+  function interval(text: string) {
+    const changed = lines(text);
+    const count = Math.min(original.length, changed.length);
+    let start = 0, tail = 0;
+    while (start < count && original[start] === changed[start]) start++;
+    while (start + tail < count && original.at(-1 - tail) === changed.at(-1 - tail)) tail++;
+    return { start, end: original.length - tail, changed };
+  }
+  const a = interval(disk), b = interval(local);
+  const [left, right] = a.start <= b.start ? [a, b] : [b, a];
+  if (left.end < right.start) {
+    const prefix = left.changed.slice(0, left.changed.length - (original.length - left.end));
+    return { text: prefix.concat(right.changed.slice(left.end)).join(''), clash: false };
+  }
+  const end = Math.max(a.end, b.end);
+  const tail = original.length - end;
+  const count = Math.max(original.length, a.changed.length, b.changed.length) - tail - left.start;
+  if (count > 1000) return { text: local, clash: true };
+  const middle = (part: string[]) => part.slice(left.start, part.length - tail).join('');
+  const result = mergeText(middle(original), middle(a.changed), middle(b.changed));
+  return { text: original.slice(0, left.start).join('') + result.text + original.slice(end).join(''), clash: result.clash };
+}
+
 /** Per-project editor state that is not part of the project's files. */
 interface LocalMeta {
   engine?: TexEngine;
@@ -86,6 +122,10 @@ export class Workspace {
   /** Local changes are numbered, so refresh() can tell which happened while it read the disk. */
   private seq = 0;
   private changedAt = new Map<string, number>();
+  private versions = new Map<string, TexVersion>();
+  onDiskEdit?: (path: string) => void;
+  onPaused?: (path: string, message: string, disk: string | null) => void;
+  onResumed?: (path: string) => void;
 
   private constructor(public project: ProjectMeta) {}
 
@@ -108,6 +148,7 @@ export class Workspace {
     const ws = new Workspace(meta);
     const now = Date.now();
     for (const f of opened.files) {
+      if (isTex(f.path) && f.text !== undefined) ws.versions.set(f.path, { path: f.path, raw: f.text });
       if (f.omitted) ws.files.set(f.path, { path: f.path, kind: 'binary', omitted: true, updatedAt: now });
       else if (f.text !== undefined) ws.files.set(f.path, { path: f.path, kind: 'text', text: f.text, updatedAt: now });
       else ws.files.set(f.path, { path: f.path, kind: 'binary', data: base64ToBytes(f.base64 ?? ''), updatedAt: now });
@@ -224,8 +265,113 @@ export class Workspace {
       const f = this.files.get(p);
       if (!f || basename(p) === KEEP) continue;
       const content = f.kind === 'text' ? (f.text ?? '') : f.data;
-      if (content !== undefined) this.enqueue(() => server.writeFile(p, content));
+      if (typeof content === 'string' && isTex(p)) {
+        const version = this.versions.get(p) ?? { path: p, raw: null };
+        this.versions.set(p, version);
+        this.enqueue(() => this.saveTex(p, version));
+      } else if (content !== undefined) this.enqueue(() => server.writeFile(p, content));
     }
+  }
+
+  /** Read just the active file. A late reply must never undo typing or a Git refresh. */
+  async refreshTex(path: string, force = false) {
+    const version = this.versions.get(path);
+    const file = this.files.get(path);
+    if (!version || !file || this.pendingOps || this.dirty.has(path)) return;
+    const disk = await server.readTextVersion(this.project.id, path, force ? undefined : version.tag);
+    if (!disk || this.pendingOps || this.dirty.has(path) || this.files.get(path) !== file || this.versions.get(path) !== version) return;
+    if (disk.raw === null) throw new Error('The file was moved or deleted on disk.');
+    version.tag = disk.tag;
+    version.raw = disk.raw;
+    this.acceptDiskText(path, normal(disk.raw));
+  }
+
+  private acceptDiskText(path: string, text: string) {
+    const file = this.files.get(path);
+    if (file?.text === undefined || normal(file.text) === text) return;
+    this.files.set(path, { ...file, text, updatedAt: Date.now() });
+    this.onDiskEdit?.(path);
+    this.emit('content', path);
+  }
+
+  private pauseTex(version: TexVersion, message: string, disk: string | null = null) {
+    if (this.versions.get(version.path) !== version) return;
+    this.dirty.add(version.path);
+    version.paused = true;
+    version.conflict = disk ?? undefined;
+    this.onPaused?.(version.path, message, disk);
+  }
+
+  /** A queued rename still needs to write to the old path, but edits follow the new one. */
+  private async saveTex(path: string, version: TexVersion, reviewed?: string) {
+    const project = this.project.id;
+    const present = () => this.versions.get(version.path) === version;
+    const pause = (message: string, disk?: string) => this.pauseTex(version, message, disk);
+    try {
+      if (version.conflict !== undefined && reviewed === undefined) {
+        return pause('Review the conflicting versions before saving.', version.conflict);
+      }
+      for (let attempt = 0; attempt < 3 && present(); attempt++) {
+        const expected = reviewed ?? version.raw;
+        const local = normal(this.getText(version.path) ?? '');
+        const raw = (expected?.startsWith('\uFEFF') ? '\uFEFF' : '') +
+          (expected?.includes('\r\n') ? local.replace(/\n/g, '\r\n') : local);
+        try {
+          await server.writeFile(path, raw, { project, expected });
+          version.raw = raw;
+          version.tag = undefined;
+          this.resume(version);
+          return;
+        } catch (error) {
+          if (!(error instanceof server.ServerError) || error.status !== 409) throw error;
+        }
+        const disk = await server.readTextVersion(project, path);
+        if (!present()) return;
+        if (disk?.raw == null) return pause('The file was moved or deleted on disk.');
+        if (reviewed !== undefined) return pause('The file changed again. Review the latest version.', disk.raw);
+        // Use the latest keystrokes, including any typed during the failed request.
+        const mine = normal(this.getText(version.path) ?? '');
+        const theirs = normal(disk.raw);
+        const merged = expected === null ? { text: mine, clash: mine !== theirs } : mergeTex(normal(expected), theirs, mine);
+        if (merged.clash) return pause('The same lines changed on disk and in the editor.', disk.raw);
+        version.raw = disk.raw;
+        version.tag = disk.tag;
+        this.acceptDiskText(version.path, merged.text);
+        if (merged.text === theirs) return this.resume(version);
+      }
+      pause('The file keeps changing on disk. Try saving again.');
+    } catch (error) {
+      pause(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private resume(version: TexVersion) {
+    if (version.paused) this.onResumed?.(version.path);
+    version.paused = false;
+    version.conflict = undefined;
+  }
+
+  /** null selects the disk copy. A merged result can only replace the revision that was reviewed. */
+  resolveTex(path: string, disk: string, local: string, result: string | null) {
+    const version = this.versions.get(path);
+    if (version?.conflict !== disk || this.getText(path) !== local) return false;
+    this.dirty.delete(path);
+    if (result === null) {
+      version.raw = disk;
+      version.tag = undefined;
+      this.acceptDiskText(path, normal(disk));
+      this.resume(version);
+      // Re-read in case the file changed while the comparison was open.
+      void this.refreshTex(path, true).catch(Workspace.onError);
+    } else {
+      this.acceptDiskText(path, normal(result));
+      this.enqueue(() => this.saveTex(path, version, disk));
+    }
+    return true;
+  }
+
+  get hasPausedWrites() {
+    return [...this.versions.values()].some((v) => v.paused);
   }
 
   get hasPendingWrites() {
@@ -345,6 +491,7 @@ export class Workspace {
   delete(path: string): string[] {
     const removed = [...this.files.keys()].filter((p) => p === path || p.startsWith(path + '/'));
     for (const p of removed) {
+      this.versions.delete(p);
       this.files.delete(p);
       this.dirty.delete(p);
       this.markChanged(p);
@@ -378,6 +525,16 @@ export class Workspace {
       const f = this.files.get(a)!;
       this.markChanged(a);
       this.markChanged(b);
+      const version = this.versions.get(a);
+      if (version) version.path = b;
+      this.versions.delete(a);
+      if (isTex(b) && f.text !== undefined) {
+        this.versions.set(b, version ?? { path: b, raw: f.text });
+      } else if (version) {
+        // A pending write must finish on the old path even when changing extension.
+        this.versions.set(b, version);
+        this.enqueue(async () => { if (this.versions.get(b) === version) this.versions.delete(b); });
+      }
       this.files.delete(a);
       this.files.set(b, { ...f, path: b, updatedAt: Date.now() });
     }
@@ -398,8 +555,8 @@ export class Workspace {
    * pull, a discard, a branch switch). Only what differs is updated, and
    * nothing is written back. Call flush() first. Files changed in the editor
    * while the folder was being read are not overwritten: an edited text is
-   * merged with the new disk version (your typing wins where both changed the
-   * same lines) and saved, and files created or deleted meanwhile stay so.
+   * merged with the new disk version. Overlapping TeX edits pause for review.
+   * Files created or deleted meanwhile stay so.
    * Returns the paths whose content changed or that appeared or disappeared.
    */
   async refresh(): Promise<string[]> {
@@ -421,7 +578,9 @@ export class Workspace {
     const changed: string[] = [];
     let treeChanged = false;
     for (const p of [...this.files.keys()]) {
+      if (this.versions.get(p)?.paused || this.dirty.has(p)) continue;
       if (!next.has(p) && !changedSince(p)) {
+        this.versions.delete(p);
         this.files.delete(p);
         this.dirty.delete(p);
         treeChanged = true;
@@ -430,10 +589,24 @@ export class Workspace {
     }
     for (const [p, f] of next) {
       const old = this.files.get(p);
+      if (this.versions.get(p)?.paused || (this.dirty.has(p) && !changedSince(p))) continue;
+      if (old || !changedSince(p)) {
+        if (isTex(p) && f.text !== undefined) this.versions.set(p, { path: p, raw: f.text });
+        else this.versions.delete(p);
+      }
       if (changedSince(p)) {
         // Deleted here meanwhile: stays deleted. Edited here meanwhile: merge with the disk.
         if (old?.kind === 'text' && f.kind === 'text' && old.text !== f.text) {
-          const merged = mergeText(before.get(p) ?? '', f.text ?? '', old.text ?? '').text;
+          const version = this.versions.get(p);
+          const base = before.get(p) ?? '';
+          const result = version
+            ? mergeTex(normal(base), normal(f.text ?? ''), normal(old.text ?? ''))
+            : mergeText(base, f.text ?? '', old.text ?? '');
+          if (result.clash && version) {
+            this.pauseTex(version, 'The same lines changed during refresh.', version.raw);
+            continue;
+          }
+          const merged = result.text;
           if (merged !== old.text) {
             this.files.set(p, { ...old, text: merged, updatedAt: now });
             changed.push(p);

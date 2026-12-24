@@ -3,6 +3,8 @@
  * is opened and kept in sync with the Workspace in both directions.
  */
 import { monaco } from './monaco';
+import diff from 'fast-diff';
+import { editorBridge } from './bridge';
 import type { Workspace } from '../state/workspace';
 import { languageFor } from '../utils/paths';
 
@@ -45,16 +47,44 @@ export function getModel(path: string): monaco.editor.ITextModel | null {
 }
 
 /** Push an external change (pull, restore, quick fix) into an open model, keeping undo history. */
-export function syncModel(path: string) {
+export function syncModel(path: string, fromDisk = false) {
   const model = models.get(path);
   const text = workspace?.getText(path);
   if (!model || model.isDisposed() || text === undefined || model.getValue() === text) return;
   suppress = true;
   try {
-    model.pushEditOperations([], [{ range: model.getFullModelRange(), text }], () => null);
+    if (fromDisk) applyDiskText(model, text);
+    else model.pushEditOperations([], [{ range: model.getFullModelRange(), text }], () => null);
   } finally {
     suppress = false;
   }
+}
+
+/** Small edits keep the selection and scroll position when an earlier line changes. */
+function applyDiskText(model: monaco.editor.ITextModel, text: string) {
+  const edits: monaco.editor.IIdentifiedSingleEditOperation[] = [];
+  let at = 0, start = 0, insert = '';
+  function flush() {
+    if (at === start && !insert) return;
+    const a = model.getPositionAt(start), b = model.getPositionAt(at);
+    edits.push({ range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), text: insert });
+    insert = '';
+  }
+  for (const [op, chunk] of diff(model.getValue(), text.replace(/\r\n?|\n/g, model.getEOL()))) {
+    if (op === diff.EQUAL) {
+      flush();
+      at += chunk.length;
+      start = at;
+    } else if (op === diff.DELETE) at += chunk.length;
+    else insert += chunk;
+  }
+  flush();
+  if (!edits.length) return;
+  const editor = editorBridge.get();
+  model.pushStackElement();
+  if (editor?.getModel() === model) editor.executeEdits('gitlatex.disk', edits);
+  else model.pushEditOperations([], edits, () => null);
+  model.pushStackElement();
 }
 
 export function syncAllModels() {
