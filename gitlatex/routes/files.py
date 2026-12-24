@@ -98,13 +98,16 @@ def save_file():
 
 @bp.route("/file-raw")
 def file_raw():
-    if not state.current_repo_path:
+    root = state.current_repo_path
+    if "project" in request.args and (not root or request.args["project"] != os.path.basename(root)):
+        return jsonify(error="The selected project changed", code="project_changed"), 409
+    if not root:
         return "No repository selected", 400
     raw_path = (request.args.get("path") or "").strip().lstrip("/\\")
     if not raw_path:
         return "Missing path", 400
-    full_path = os.path.normpath(os.path.join(state.current_repo_path, raw_path))
-    repo_root = os.path.realpath(state.current_repo_path)
+    full_path = os.path.normpath(os.path.join(root, raw_path))
+    repo_root = os.path.realpath(root)
     if os.path.realpath(full_path) != repo_root and not os.path.realpath(full_path).startswith(repo_root + os.sep):
         return "File not found", 404
     if not os.path.isfile(full_path):
