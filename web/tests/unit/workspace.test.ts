@@ -35,7 +35,14 @@ function fakeServer() {
           files: [...files].map(([path, v]) => (v.startsWith('b64:') ? { path, base64: v.slice(4) } : { path, text: v })),
           folders: [...dirs].sort(),
         });
+      case '/file-raw': {
+        const path = new URL(url, 'http://localhost').searchParams.get('path')!;
+        return files.has(path) ? new Response(files.get(path)) : new Response(null, { status: 404 });
+      }
       case '/api/fs/write':
+        if ('expected' in body && body.expected !== (files.get(String(body.path)) ?? null)) {
+          return json({ error: 'File changed on disk' }, 409);
+        }
         files.set(String(body.path), (body.text as string) ?? `b64:${String(body.base64)}`);
         parents(String(body.path));
         return json({ success: true });
@@ -120,7 +127,7 @@ describe('Workspace', () => {
     expect(server.files.has('gone.tex')).toBe(false);
   });
 
-  it('refresh() lets your typing win where the disk changed the same line meanwhile', async () => {
+  it('refresh() preserves typing and the disk copy when the same TeX line changed during a pull', async () => {
     const id = await Workspace.create('q', 'blank', [{ path: 'main.tex', text: 'a\nb\nc\n' }]);
     const ws = await Workspace.open(id);
     server.files.set('main.tex', 'a\nB (disk)\nc\n');
@@ -131,6 +138,10 @@ describe('Workspace', () => {
     release();
     await refreshing;
     expect(ws.getText('main.tex')).toBe('a\nB (typed)\nc\n');
+    await ws.flush();
+    expect(ws.hasPausedWrites).toBe(true);
+    expect(server.files.get('main.tex')).toBe('a\nB (disk)\nc\n');
+    expect(ws.resolveTex('main.tex', 'a\nB (disk)\nc\n', 'a\nB (typed)\nc\n', 'a\nB (typed)\nc\n')).toBe(true);
     await ws.flush();
     expect(server.files.get('main.tex')).toBe('a\nB (typed)\nc\n');
   });
@@ -147,6 +158,92 @@ describe('Workspace', () => {
     expect(ws.getText('main.tex')).toBe('a (pulled)\n');
     expect(ws.get('old.tex')).toBeUndefined();
     expect(ws.hasPendingWrites).toBe(false);
+  });
+
+  it('refreshes only the requested TeX file without scheduling a write', async () => {
+    server.files.set('main.tex', 'old');
+    server.files.set('other.tex', 'original');
+    const ws = await Workspace.open('paper');
+    server.files.set('main.tex', '\uFEFFnew\r\n');
+    server.files.set('other.tex', 'changed');
+    await ws.refreshTex('main.tex');
+    expect(ws.getText('main.tex')).toBe('new\n');
+    expect(ws.getText('other.tex')).toBe('original');
+    expect(ws.hasPendingWrites).toBe(false);
+    expect(server.log).not.toContain('/api/fs/write');
+    ws.setText('main.tex', 'edited\n');
+    await ws.flush();
+    expect(server.files.get('main.tex')).toBe('\uFEFFedited\r\n');
+  });
+
+  it('does not apply a late read over typing and merges independent lines before saving', async () => {
+    server.files.set('main.tex', 'a\nb\nc\n');
+    const ws = await Workspace.open('paper');
+    server.files.set('main.tex', 'A\nb\nc\n');
+    const reading = ws.refreshTex('main.tex');
+    ws.setText('main.tex', 'a\nb\nC\n');
+    await reading;
+    expect(ws.getText('main.tex')).toBe('a\nb\nC\n');
+    await ws.flush();
+    expect(ws.getText('main.tex')).toBe('A\nb\nC\n');
+    expect(server.files.get('main.tex')).toBe('A\nb\nC\n');
+  });
+
+  it('combines insertions and deletions at opposite ends of a long repetitive document', async () => {
+    const repeated = '\\par\nSame line\n\n'.repeat(1500);
+    server.files.set('main.tex', 'heading\n' + repeated + 'end\n');
+    const ws = await Workspace.open('paper');
+    ws.setText('main.tex', 'heading\n' + repeated);
+    server.files.set('main.tex', 'title\nheading\n' + repeated + 'end\n');
+    await ws.flush();
+    expect(server.files.get('main.tex')).toBe('title\nheading\n' + repeated);
+    expect(ws.hasPendingWrites).toBe(false);
+  });
+
+  it('keeps both versions until the user chooses the disk copy', async () => {
+    server.files.set('main.tex', 'base');
+    const ws = await Workspace.open('paper');
+    ws.setText('main.tex', 'mine');
+    server.files.set('main.tex', 'theirs');
+    await ws.flush();
+    expect(ws.hasPausedWrites).toBe(true);
+    expect(ws.getText('main.tex')).toBe('mine');
+    expect(server.files.get('main.tex')).toBe('theirs');
+    ws.setText('main.tex', 'more typing');
+    await ws.flush();
+    expect(ws.resolveTex('main.tex', 'theirs', 'mine', null)).toBe(false);
+    expect(ws.resolveTex('main.tex', 'theirs', 'more typing', null)).toBe(true);
+    expect(ws.hasPausedWrites).toBe(false);
+    expect(ws.getText('main.tex')).toBe('theirs');
+  });
+
+  it('checks the reviewed disk version again before replacing it with a manual merge', async () => {
+    server.files.set('main.tex', 'base');
+    const ws = await Workspace.open('paper');
+    ws.setText('main.tex', 'draft');
+    server.files.set('main.tex', 'other');
+    await ws.flush();
+    server.files.set('main.tex', 'newer');
+    expect(ws.resolveTex('main.tex', 'other', 'draft', 'my result')).toBe(true);
+    await ws.flush();
+    expect(ws.hasPausedWrites).toBe(true);
+    expect(server.files.get('main.tex')).toBe('newer');
+    expect(ws.getText('main.tex')).toBe('my result');
+    expect(ws.resolveTex('main.tex', 'newer', 'my result', 'combined')).toBe(true);
+    await ws.flush();
+    expect(server.files.get('main.tex')).toBe('combined');
+    expect(ws.hasPendingWrites).toBe(false);
+  });
+
+  it('does not recreate a file removed outside the editor', async () => {
+    server.files.set('main.tex', 'base');
+    const ws = await Workspace.open('paper');
+    server.files.delete('main.tex');
+    ws.setText('main.tex', 'local');
+    await ws.flush();
+    expect(server.files.has('main.tex')).toBe(false);
+    expect(ws.getText('main.tex')).toBe('local');
+    expect(ws.hasPausedWrites).toBe(true);
   });
 
   it('creates, edits, renames and deletes, and the folder on disk follows', async () => {

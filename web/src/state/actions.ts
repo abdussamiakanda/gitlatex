@@ -6,6 +6,7 @@
 import { EngineClient, CompileCancelledError } from '../engine/EngineClient';
 import type { TexEngine } from '../engine/protocol';
 import { Workspace, detectEngine, guessMainFile } from './workspace';
+import { watchDisk } from './watch-disk';
 import { useEffect, useState } from 'react';
 import { getState, setState, useStore, patchCompile, toast, dismissToast, openDialog, initialCompile, updateSettings, closeDialog, getCompilerApi, normalizeCompilerApiUrl } from './store';
 import * as server from '../storage/server';
@@ -126,7 +127,8 @@ export async function openProject(id: string) {
   }
   ws = next;
   bindWorkspace(next);
-  unsubscribe = next.subscribe((kind) => {
+  const stopWatching = watchDisk(next);
+  const stopListening = next.subscribe((kind) => {
     if (kind === 'meta') setState({ project: { ...next.project } });
     if (kind === 'tree') setState((s) => ({ treeVersion: s.treeVersion + 1, project: { ...next.project } }));
     if (kind === 'content') setState((s) => ({ contentVersion: s.contentVersion + 1 }));
@@ -136,6 +138,7 @@ export async function openProject(id: string) {
       scheduleScmRefresh();
     }
   });
+  unsubscribe = () => { stopWatching(); stopListening(); };
   const files = new Set(next.paths());
   const openTabs = (next.project.openTabs ?? []).filter((p) => files.has(p));
   if (!openTabs.length && files.has(next.project.mainFile)) openTabs.push(next.project.mainFile);
@@ -802,6 +805,7 @@ export async function compile(opts: { clean?: boolean; reason?: 'manual' | 'auto
   const persist = opts.reason !== 'open' || !current.get(stripExt(project.mainFile) + '.pdf');
   try {
     await current.flush();
+    if (current.hasPausedWrites) throw new Error('Resolve the pending file changes before compiling.');
     const result =
       backend === 'local'
         ? await buildLocally(current)
@@ -1100,6 +1104,7 @@ function setScm(st: server.ScmStatus | null) {
 async function scmStep(title: string, fn: () => Promise<server.ScmResult>, touchesFiles = false): Promise<server.ScmResult | undefined> {
   try {
     await ws?.flush();
+    if (ws?.hasPausedWrites) throw new Error('Resolve the pending file changes before running Git.');
     const res = await fn();
     setScm(res.status);
     if (touchesFiles) await syncFromDisk();
@@ -1278,6 +1283,7 @@ export const openPublishDialog = () => openDialog({ type: 'publish' });
 
 export async function scmPublish(opts: { url?: string; name?: string; private?: boolean }) {
   await ws?.flush();
+  if (ws?.hasPausedWrites) throw new Error('Resolve the pending file changes before publishing.');
   const res = await server.scm.publish(opts); // errors are shown in the dialog
   setScm(res.status);
   bumpGit();

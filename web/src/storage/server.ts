@@ -89,7 +89,23 @@ export const cloneProject = (repoUrl: string) => post('/clone', { repoUrl });
 
 // ---- files -------------------------------------------------------------------------
 
-export const writeFile = (path: string, content: string | Uint8Array) => post('/api/fs/write', { path, ...payload(content) });
+export const writeFile = (path: string, content: string | Uint8Array, guard?: { project: string; expected: string | null }) =>
+  post('/api/fs/write', { path, ...payload(content), ...guard });
+
+/** null means unchanged. A missing file is distinct from an empty one. */
+export async function readTextVersion(project: string, path: string, tag?: string) {
+  const res = await fetch('/file-raw' + qs({ project, path }), {
+    cache: 'no-store', headers: tag ? { 'If-None-Match': tag } : {},
+  });
+  if (res.status === 304) return null;
+  if (res.status === 404) return { raw: null, tag: undefined };
+  if (res.status === 409) throw new ServerError('The selected project changed.', 409);
+  if (!res.ok) throw new ServerError('Could not read the file from disk.', res.status);
+  // Keep the BOM and line endings for byte-exact conditional writes.
+  const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await res.arrayBuffer());
+  if (raw.includes('\0')) throw new Error('The file is no longer text.');
+  return { raw, tag: res.headers.get('etag') ?? undefined };
+}
 export const makeDir = (path: string) => post('/api/fs/mkdir', { path });
 export const deletePath = (path: string) => post('/api/fs/delete', { path });
 export const movePath = (from: string, to: string) => post('/api/fs/move', { from, to });
